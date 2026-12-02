@@ -144,10 +144,12 @@ export async function updateProfileRecord(input: UpdateProfileInput): Promise<Ma
     throw new Error(`Profile not found: ${input.profileId}`);
   }
 
-  profile.provider.displayName = input.provider.displayName;
-  profile.provider.baseUrl = input.provider.baseUrl;
-  profile.provider.model = input.provider.model;
-  profile.provider.reasoningEffort = input.provider.reasoningEffort ?? profile.provider.reasoningEffort;
+  if (input.provider) {
+    profile.provider.displayName = input.provider.displayName;
+    profile.provider.baseUrl = input.provider.baseUrl;
+    profile.provider.model = input.provider.model;
+    profile.provider.reasoningEffort = input.provider.reasoningEffort ?? profile.provider.reasoningEffort;
+  }
   profile.appearance = {
     ...normalizeProfile(profile).appearance,
     ...(input.appearance?.iconBackgroundColor ? { iconBackgroundColor: normalizeHexColor(input.appearance.iconBackgroundColor) } : {})

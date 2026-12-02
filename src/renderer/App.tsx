@@ -139,7 +139,10 @@ const TEXT: Record<Language, Record<string, string>> = {
     generating: "生成中",
     profileName: "配置名称",
     profileColor: "图标颜色",
-    profileColorNote: "用于生成启动器图标，并在左侧列表显示同色标记。",
+    profileColorNote: "用于在管理器中区分此 Profile。",
+    saveProfileColor: "保存颜色",
+    profileColorSaved: "颜色已保存。",
+    profileColorSaveFailed: "无法保存颜色。",
     profileColorReview: "图标颜色",
     inheritConfig: "沿用当前 Codex 设置",
     inheritConfigDesc: "保留已有插件、服务、可信项目和功能开关。",
@@ -358,7 +361,10 @@ const TEXT: Record<Language, Record<string, string>> = {
     generating: "Generating...",
     profileName: "Profile name",
     profileColor: "Icon color",
-    profileColorNote: "Used for the generated launcher icon and matching sidebar identity mark.",
+    profileColorNote: "Identifies this profile in the manager.",
+    saveProfileColor: "Save color",
+    profileColorSaved: "Color saved.",
+    profileColorSaveFailed: "Failed to save color.",
     profileColorReview: "Icon color",
     inheritConfig: "Inherit my default Codex config",
     inheritConfigDesc: "Keep existing plugins, MCP servers, trusted projects, and feature flags.",
@@ -545,7 +551,7 @@ export function App() {
   const appliedReauthorizationSessionId = useRef<string | null>(null);
   const [form, setForm] = useState(DEFAULT_FORM);
   const [isCreating, setIsCreating] = useState(false);
-  const [isUpdatingProfile, setIsUpdatingProfile] = useState(false);
+  const [profileUpdate, setProfileUpdate] = useState<"appearance" | "provider" | null>(null);
   const [isTestingProvider, setIsTestingProvider] = useState(false);
   const [isTestingEditProvider, setIsTestingEditProvider] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -568,8 +574,7 @@ export function App() {
     providerName: "",
     baseUrl: "",
     model: "",
-    apiKey: "",
-    iconBackgroundColor: DEFAULT_PROFILE_COLOR
+    apiKey: ""
   });
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const hasCheckedForUpdatesOnLaunch = useRef(false);
@@ -588,6 +593,8 @@ export function App() {
     () => visibleProfiles.find((profile) => profile.id === selectedProfileId) ?? visibleProfiles[0] ?? null,
     [selectedProfileId, visibleProfiles]
   );
+  const selectedProfileKey = selectedProfile?.id;
+  const { displayName: selectedProviderName, baseUrl: selectedBaseUrl, model: selectedModel } = selectedProfile?.provider ?? {};
 
   const currentStepIndex = WIZARD_STEPS.findIndex((step) => step === wizardStep);
   const canGoBack = currentStepIndex > 0;
@@ -661,16 +668,19 @@ export function App() {
   }, [toastMessage]);
 
   useEffect(() => {
-    if (!selectedProfile) return;
+    if (!selectedProfileKey) return;
     setEditForm({
-      providerName: selectedProfile.provider.displayName,
-      baseUrl: selectedProfile.provider.baseUrl ?? "",
-      model: selectedProfile.provider.model,
-      apiKey: "",
-      iconBackgroundColor: getProfileColor(selectedProfile)
+      providerName: selectedProviderName ?? "",
+      baseUrl: selectedBaseUrl ?? "",
+      model: selectedModel ?? "",
+      apiKey: ""
     });
     setEditProviderTest(null);
     setEditProviderModels(null);
+  }, [selectedProfileKey, selectedProviderName, selectedBaseUrl, selectedModel]);
+
+  useEffect(() => {
+    if (!selectedProfile) return;
     void window.codexProfileManager.listConfigBackups(selectedProfile.id).then(setConfigBackups);
   }, [selectedProfile]);
 
@@ -998,16 +1008,13 @@ export function App() {
   }
 
   async function saveSelectedProfile() {
-    if (!selectedProfile) return;
-    setIsUpdatingProfile(true);
+    if (!selectedProfile || profileUpdate) return;
+    setProfileUpdate("provider");
     setToastMessage(null);
 
     try {
       const result = await window.codexProfileManager.updateProfile({
         profileId: selectedProfile.id,
-        appearance: {
-          iconBackgroundColor: sanitizeProfileColor(editForm.iconBackgroundColor)
-        },
         provider: {
           displayName: editForm.providerName,
           baseUrl: editForm.baseUrl,
@@ -1017,12 +1024,31 @@ export function App() {
       });
       await refresh();
       setSelectedProfileId(result.profile.id);
-      setEditForm((current) => ({ ...current, apiKey: "", iconBackgroundColor: getProfileColor(result.profile) }));
+      setEditForm((current) => ({ ...current, apiKey: "" }));
       showToast(languageText(`已保存 ${result.profile.name}，配置和启动器已更新。`, `Updated ${result.profile.name}. Config and launcher were regenerated.`, `Профиль ${result.profile.name} сохранён. Конфигурация и ярлык обновлены.`));
     } catch (error) {
       showToast(error instanceof Error ? error.message : languageText("保存失败。", "Failed to update profile.", "Не удалось сохранить профиль."));
     } finally {
-      setIsUpdatingProfile(false);
+      setProfileUpdate(null);
+    }
+  }
+
+  async function saveSelectedProfileColor(iconBackgroundColor: string) {
+    if (!selectedProfile || profileUpdate) return;
+    setProfileUpdate("appearance");
+    setToastMessage(null);
+
+    try {
+      const { profile } = await window.codexProfileManager.updateProfile({
+        profileId: selectedProfile.id,
+        appearance: { iconBackgroundColor }
+      });
+      setProfiles((current) => current.map((item) => item.id === profile.id ? { ...item, appearance: profile.appearance } : item));
+      showToast(t.profileColorSaved);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : t.profileColorSaveFailed);
+    } finally {
+      setProfileUpdate(null);
     }
   }
 
@@ -1366,15 +1392,14 @@ export function App() {
           </div>
           {selectedProfile ? (
             <div className="profile-detail">
-              <div className="edit-box">
-                <h4>{t.appearance}</h4>
-                <ColorPicker
-                  label={t.profileColor}
-                  note={t.profileColorNote}
-                  value={editForm.iconBackgroundColor}
-                  onChange={(iconBackgroundColor) => setEditForm({ ...editForm, iconBackgroundColor })}
-                />
-              </div>
+              <ProfileAppearanceEditor
+                key={selectedProfile.id}
+                color={getProfileColor(selectedProfile)}
+                busy={profileUpdate !== null}
+                saving={profileUpdate === "appearance"}
+                onSave={saveSelectedProfileColor}
+                t={t}
+              />
               {(selectedProfile.auth?.mode ?? "api_key") === "chatgpt_account" ? (
                 <div className="edit-box account-profile-box">
                   <span className="auth-mode-icon"><User size={16} /></span>
@@ -1439,8 +1464,8 @@ export function App() {
                       <TestTube2 size={15} />
                       {isTestingEditProvider ? t.testing : t.test}
                     </button>
-                    <button className="button secondary" disabled={isUpdatingProfile || !editForm.providerName || !editForm.baseUrl || !editForm.model} onClick={() => void saveSelectedProfile()} type="button">
-                      {isUpdatingProfile ? t.saving : t.saveProvider}
+                    <button className="button secondary" disabled={profileUpdate !== null || !editForm.providerName || !editForm.baseUrl || !editForm.model} onClick={() => void saveSelectedProfile()} type="button">
+                      {profileUpdate === "provider" ? t.saving : t.saveProvider}
                     </button>
                   </div>
                   <ProviderTestBox providerTest={editProviderTest} t={t} />
@@ -2732,6 +2757,29 @@ function ProfileRow({ onSelect, profile, selected }: { onSelect: () => void; pro
       <span className="profile-meta">{profile.provider.displayName} / {profile.provider.model}</span>
       {profile.status === "deleted" ? <span className="runtime-badge deleted">Removed</span> : null}
     </button>
+  );
+}
+
+function ProfileAppearanceEditor({ color, busy, saving, onSave, t }: {
+  color: string;
+  busy: boolean;
+  saving: boolean;
+  onSave: (color: string) => Promise<void>;
+  t: Record<string, string>;
+}) {
+  const [draftColor, setDraftColor] = useState(color);
+  const normalizedColor = sanitizeProfileColor(draftColor);
+
+  return (
+    <div className="edit-box">
+      <h4>{t.appearance}</h4>
+      <ColorPicker label={t.profileColor} note={t.profileColorNote} value={draftColor} onChange={setDraftColor} />
+      <div>
+        <button className="button secondary" disabled={busy || normalizedColor === color} onClick={() => void onSave(normalizedColor)} type="button">
+          {saving ? t.saving : t.saveProfileColor}
+        </button>
+      </div>
+    </div>
   );
 }
 

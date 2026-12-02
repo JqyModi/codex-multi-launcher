@@ -184,7 +184,7 @@ export interface CreateProfileResult {
 export interface UpdateProfileInput {
   profileId: string;
   appearance?: Partial<ProfileAppearance>;
-  provider: {
+  provider?: {
     displayName: string;
     baseUrl?: string;
     model: string;
