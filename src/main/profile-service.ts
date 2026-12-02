@@ -178,6 +178,17 @@ export async function refreshActiveProfileLaunchers(): Promise<void> {
 export async function updateProfile(input: UpdateProfileInput): Promise<UpdateProfileResult> {
   const profile = await updateProfileRecord(input);
 
+  if (!input.provider) {
+    if (getRuntimePlatform() === "darwin") {
+      await generateLauncher(profile);
+    }
+    return {
+      profile,
+      configPath: path.join(profile.paths.codexHome, "config.toml"),
+      launcherPath: profile.paths.launcherPath
+    };
+  }
+
   if (isApiKeyProfile(profile) && input.provider.apiKey) {
     await upsertApiKey({
       profileId: profile.id,
