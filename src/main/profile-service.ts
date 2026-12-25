@@ -88,7 +88,11 @@ export async function createProfile(input: CreateProfileInput): Promise<CreatePr
       await inheritDefaultCodexHomeResources(profile);
     }
     if (resolvedInput.syncHistory?.enabled) {
-      await syncSessionHistory(profile, resolvedInput.syncHistory, await resolveSessionHistorySources(resolvedInput, profile));
+      const report = await syncSessionHistory(profile, resolvedInput.syncHistory, await resolveSessionHistorySources(resolvedInput, profile));
+      // Leave a local, content-free diagnostic for partial imports.
+      const logDir = path.join(profile.paths.codexHome, "logs");
+      await fs.mkdir(logDir, { recursive: true });
+      await fs.writeFile(path.join(logDir, "history-sync.json"), JSON.stringify(report), { mode: 0o600 });
     }
     const configPath = await writeCodexConfig(profile, { inheritDefaultConfig: resolvedInput.inheritDefaultConfig });
     const launcher = await generateLauncher(profile);
