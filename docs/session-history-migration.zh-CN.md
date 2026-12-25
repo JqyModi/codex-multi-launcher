@@ -13,7 +13,8 @@
 
 两类历史底层用的是同一套存储模型，区别只在归类方式：
 
-- 项目线程：通过 `cwd == projectPath` 或 `cwd` 位于 `projectPath` 下筛选。
+- 同步项目时保留 SQLite 中已有的项目归属，并按会话工作目录匹配项目根目录。旧版客户端在 `project-order` 或 `electron-saved-workspace-roots` 中保存路径。新版的 `project-order` 可能保存项目 ID，实际路径来自 `local-projects[*].rootPaths` 或 SQLite 的 `project_roots`。
+- 未指定项目 ID 时，按匹配最深的 SQLite 根目录归类。多个项目共用该目录时保留未分组状态。缺少会话文件的记录会跳过。可运行 `npm run verify:project-history`，使用临时数据验证两种格式。
 - 任务线程：是普通用户线程，只是没有被项目归类，通常落在临时 / 日期型工作目录里。
 
 ## 关键文件
