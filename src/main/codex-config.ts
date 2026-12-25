@@ -1,6 +1,8 @@
+import { importRollouts, type SessionReference, type SessionSyncReport } from "./session-rollouts.js";
 import fs from "node:fs/promises";
 import { execFile } from "node:child_process";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { ensureDir, pathExists } from "./fs-utils.js";
 import { getDefaultCodexHome, getRuntimePlatform } from "./paths.js";
@@ -17,18 +19,15 @@ const INHERITED_CODEX_HOME_ENTRIES = [
   "plugins"
 ];
 
-const SESSION_HISTORY_DIRECTORIES = [
-  "sessions",
-  "archived_sessions"
-];
-
 const SESSION_HISTORY_INDEX_FILES = [
   "session_index.jsonl",
   "history.jsonl"
 ];
 
 const GLOBAL_STATE_FILE = ".codex-global-state.json";
-const DESKTOP_CATALOG_DB = path.join("sqlite", "codex-dev.db");
+const GLOBAL_STATE_DB = ".codex-global-state.sqlite";
+const PROJECT_MAPPING = "app-server-project-id-by-legacy-project-id-by-host";
+const PROJECT_KEYS = ["local-projects", "project-order", "thread-project-assignments", "thread-project-membership-host-ids", PROJECT_MAPPING];
 const THREAD_STATE_DATABASE_PATHS = [
   "state_5.sqlite",
   path.join("sqlite", "state_5.sqlite")
@@ -52,7 +51,7 @@ interface NodeSqliteDatabase {
 }
 
 interface NodeSqliteModule {
-  DatabaseSync: new (databasePath: string) => NodeSqliteDatabase;
+  DatabaseSync: new (databasePath: string, options?: { readOnly: boolean }) => NodeSqliteDatabase;
 }
 
 let nodeSqliteModulePromise: Promise<NodeSqliteModule | null> | null = null;
@@ -133,14 +132,16 @@ export async function inheritDefaultCodexHomeResources(profile: ManagedProfile):
   await Promise.all(INHERITED_CODEX_HOME_ENTRIES.map((entry) => copyIfExists(path.join(defaultCodexHome, entry), path.join(profileCodexHome, entry))));
 }
 
-export async function syncSessionHistory(profile: ManagedProfile, historySync: SessionHistorySyncInput, resolvedSources?: SessionHistorySyncResolvedSource[]): Promise<void> {
+export async function syncSessionHistory(profile: ManagedProfile, historySync: SessionHistorySyncInput, resolvedSources?: SessionHistorySyncResolvedSource[]): Promise<SessionSyncReport> {
   const defaultCodexHome = path.resolve(getDefaultCodexHome());
   const profileCodexHome = path.resolve(profile.paths.codexHome);
   const sources = resolvedSources?.length
     ? resolvedSources
     : [{ type: "default" as const, label: "Current Codex / ChatGPT", codexHome: defaultCodexHome }];
 
-  const retainedSessionIds = new Set<string>();
+  const report: SessionSyncReport = {
+    copied: 0, preserved: 0, skipped: { missing: 0, invalid: 0, outsideScope: 0 }, failures: []
+  };
 
   await ensureDir(profile.paths.codexHome);
   for (const source of sources) {
@@ -148,8 +149,9 @@ export async function syncSessionHistory(profile: ManagedProfile, historySync: S
     if (sourceCodexHome === profileCodexHome || !(await pathExists(sourceCodexHome))) {
       continue;
     }
-    await syncSessionHistoryIfRequested(sourceCodexHome, profileCodexHome, profile.provider.id, historySync, retainedSessionIds);
+    await syncSessionHistoryIfRequested(sourceCodexHome, profileCodexHome, profile.provider.id, historySync, report);
   }
+  return report;
 }
 
 export async function repairProfileGlobalState(profile: ManagedProfile): Promise<void> {
@@ -163,7 +165,7 @@ export async function repairProfileGlobalState(profile: ManagedProfile): Promise
   await fs.writeFile(statePath, `${JSON.stringify(repairedState)}\n`, { mode: 0o600 });
 }
 
-async function syncSessionHistoryIfRequested(sourceCodexHome: string, profileCodexHome: string, profileProviderId: string, historySync: SessionHistorySyncInput | undefined, retainedSessionIds: Set<string>): Promise<void> {
+async function syncSessionHistoryIfRequested(sourceCodexHome: string, profileCodexHome: string, profileProviderId: string, historySync: SessionHistorySyncInput | undefined, report: SessionSyncReport): Promise<void> {
   const legacyProjectPath = process.env.CODEX_PROFILE_MANAGER_SESSION_SYNC_PROJECT?.trim();
   const shouldSync = historySync?.enabled || Boolean(legacyProjectPath);
   if (!shouldSync) {
@@ -171,74 +173,120 @@ async function syncSessionHistoryIfRequested(sourceCodexHome: string, profileCod
   }
 
   const syncScope = historySync?.scope ?? "projects";
-  const projectPaths = await getProjectHistoryRoots(sourceCodexHome, legacyProjectPath);
-  const sourceSessionIds = new Set<string>();
+  const sourceStateDb = path.join(sourceCodexHome, "state_5.sqlite");
+  const threadColumns = new Set<string>();
+  if (await pathExists(sourceStateDb)) {
+    for (const column of await querySqliteRows(sourceStateDb, "PRAGMA table_info(threads)")) {
+      threadColumns.add(String(column.name));
+    }
+  }
+  const sourceState = await readProjectState(sourceCodexHome);
+  const projectPaths = await getProjectHistoryRoots(sourceCodexHome, sourceState, legacyProjectPath);
+  const assignments = localAssignments(sourceState, projectPaths);
+  const references: SessionReference[] = [];
   const selectors: HistorySyncSelectors = {
     scope: syncScope,
     projectPaths,
+    assignedThreadIds: new Set(legacyProjectPath ? [] : assignments.keys()),
     sourceTaskRoots: getTaskHistoryRoots(sourceCodexHome)
   };
-  const threadReferences = await collectSourceThreadReferencesIfPossible(path.join(sourceCodexHome, "state_5.sqlite"), selectors);
-  for (const threadReference of threadReferences) {
-    sourceSessionIds.add(threadReference.id);
-    retainedSessionIds.add(threadReference.id);
-  }
-
-  for (const entry of SESSION_HISTORY_DIRECTORIES) {
-    const sourceRoot = path.join(sourceCodexHome, entry);
-    if (!(await pathExists(sourceRoot))) {
-      continue;
+  if (threadColumns.size) {
+    const fields = ["id", "cwd", "rollout_path", "project_id", "attached_thread_parent_id"].filter(k => threadColumns.has(k));
+    const rows = await querySqliteRows(sourceStateDb, `SELECT ${fields.join(",")} FROM threads`);
+    for (const row of rows) {
+      if (typeof row.id !== "string" || typeof row.cwd !== "string" || typeof row.rollout_path !== "string") continue;
+      if (!legacyProjectPath && row.project_id != null) selectors.assignedThreadIds.add(row.id);
+      references.push({ id: row.id, cwd: row.cwd, rolloutPath: row.rollout_path });
     }
-
-    await copySessionHistoryDirectory(sourceRoot, path.join(profileCodexHome, entry), selectors, profileProviderId, sourceSessionIds);
+    // Attached chats can retain the previous directory of a renamed project.
+    for (const row of rows) {
+      if (typeof row.attached_thread_parent_id === "string" && selectors.assignedThreadIds.has(row.attached_thread_parent_id)) {
+        selectors.assignedThreadIds.add(String(row.id));
+      }
+    }
   }
-  for (const sessionId of sourceSessionIds) {
-    retainedSessionIds.add(sessionId);
+  const targetDb = path.join(profileCodexHome, "state_5.sqlite");
+  const existing = new Map<string, string>();
+  if (await pathExists(targetDb) && await sqliteTableExists(targetDb, "threads")) {
+    for (const row of await querySqliteRows(targetDb, "SELECT id, rollout_path FROM threads")) {
+      existing.set(String(row.id), String(row.rollout_path));
+    }
   }
-  await copyReferencedSessionRollouts(threadReferences, sourceCodexHome, profileCodexHome, profileProviderId);
+  const hosts = asStringRecord(sourceState["thread-project-membership-host-ids"]);
+  const memberships = asObject(sourceState["thread-project-assignments"]);
+  const imported = await importRollouts(sourceCodexHome, profileCodexHome, profileProviderId, references, existing,
+    (sessionId, cwd) => (!hosts[sessionId] || hosts[sessionId] === "local") &&
+      asObject(memberships[sessionId]).projectKind !== "remote" &&
+      shouldSyncSessionMetadata({ sessionId, cwd }, selectors), report);
+  const sourceSessionIds = new Set(imported.keys());
+  if (!sourceSessionIds.size) return;
+  const targetState = await readProjectState(profileCodexHome);
+  const sourceMap = projectMapping(sourceState, sourceCodexHome);
+  const assignedProjects = new Map<string, string>();
+  const localTarget = localAssignments(targetState, projectPaths);
+  const targetMap = projectMapping(targetState, profileCodexHome);
+  for (const id of sourceSessionIds) {
+    const project = localTarget.get(id) ?? assignments.get(id);
+    if (project && syncScope !== "tasks") {
+      const serverId = targetMap[project] ?? sourceMap[project] ?? project;
+      assignedProjects.set(id, serverId);
+    }
+  }
 
   await Promise.all(SESSION_HISTORY_INDEX_FILES.map((entry) => copyFilteredSessionIndexFile(
     path.join(sourceCodexHome, entry),
     path.join(profileCodexHome, entry),
     sourceSessionIds
   )));
-  const sourceStateDb = path.join(sourceCodexHome, "state_5.sqlite");
-  await Promise.all(THREAD_STATE_DATABASE_PATHS.map((entry) => syncProjectThreadStateIfPossible(
-    sourceStateDb,
-    path.join(profileCodexHome, entry),
-    sourceCodexHome,
-    profileCodexHome,
-    profileProviderId,
-    sourceSessionIds,
-    retainedSessionIds
-  )));
-  await syncProjectDesktopCatalogIfPossible(sourceCodexHome, profileCodexHome, profileProviderId, retainedSessionIds);
-  await syncProjectGlobalStateIfPossible(sourceCodexHome, profileCodexHome, projectPaths, syncScope, sourceSessionIds);
+  if (threadColumns.size) {
+    const schema = await querySqliteRows(sourceStateDb,
+      "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY rowid");
+    const state = {
+      sourceDb: sourceStateDb, schema, threadColumns, imported, assignedProjects,
+      projectPaths: syncScope === "tasks" ? [] : projectPaths
+    };
+    await Promise.all(THREAD_STATE_DATABASE_PATHS.map((entry) => syncProjectThreadState(
+      state, path.join(profileCodexHome, entry), profileProviderId
+    )));
+  }
+  await syncPaginatedHistory(sourceCodexHome, profileCodexHome, sourceSessionIds);
+  await syncProjectDesktopCatalogIfPossible(sourceCodexHome, profileCodexHome, sourceSessionIds);
+  await syncProjectGlobalStateIfPossible(sourceCodexHome, profileCodexHome, projectPaths, syncScope, sourceSessionIds, sourceState, targetState);
 }
 
 interface HistorySyncSelectors {
   scope: SessionHistorySyncScope;
   projectPaths: string[];
+  assignedThreadIds: Set<string>;
   sourceTaskRoots: string[];
 }
 
-interface ThreadReference {
-  id: string;
-  rolloutPath: string;
-}
-
-async function getProjectHistoryRoots(defaultCodexHome: string, legacyProjectPath?: string): Promise<string[]> {
+async function getProjectHistoryRoots(defaultCodexHome: string, state: Record<string, unknown>, legacyProjectPath?: string): Promise<string[]> {
   if (legacyProjectPath) {
     return [path.resolve(legacyProjectPath)];
   }
 
-  const statePath = path.join(defaultCodexHome, GLOBAL_STATE_FILE);
-  const state = await readJsonObject(statePath);
+  // project-order can mix legacy paths and opaque IDs. Never resolve an ID
+  // against the launcher's working directory.
   const roots = [
     ...asStringArray(state["project-order"]),
-    ...asStringArray(state["electron-saved-workspace-roots"])
-  ].map((entry) => path.resolve(entry));
-  return Array.from(new Set(roots));
+    ...asStringArray(state["electron-saved-workspace-roots"]),
+    ...Object.values(asObject(state["local-projects"])).flatMap(project => asStringArray(asObject(project).rootPaths))
+  ];
+  const db = path.join(defaultCodexHome, "state_5.sqlite");
+  if (await pathExists(db) && await sqliteTableExists(db, "project_roots")) {
+    const rows = await querySqliteRows(db, "SELECT DISTINCT path FROM project_roots");
+    for (const row of rows) {
+      if (typeof row.path === "string") {
+        roots.push(row.path);
+      }
+    }
+  }
+  return Array.from(new Set(roots.filter(isProjectRoot).map(root => path.resolve(root))));
+}
+
+function isProjectRoot(root: string): boolean {
+  return path.isAbsolute(root) && isSafeGlobalWorkspaceRoot(root);
 }
 
 function getTaskHistoryRoots(sourceCodexHome: string): string[] {
@@ -248,117 +296,9 @@ function getTaskHistoryRoots(sourceCodexHome: string): string[] {
   ].map((entry) => path.resolve(entry))));
 }
 
-async function copySessionHistoryDirectory(sourceRoot: string, destinationRoot: string, selectors: HistorySyncSelectors, profileProviderId: string, inheritedSessionIds: Set<string>): Promise<void> {
-  const entries = await fs.readdir(sourceRoot, { withFileTypes: true });
-  await Promise.all(entries.map(async (entry) => {
-    const sourcePath = path.join(sourceRoot, entry.name);
-    const destinationPath = path.join(destinationRoot, entry.name);
-
-    if (entry.isDirectory()) {
-      await copySessionHistoryDirectory(sourcePath, destinationPath, selectors, profileProviderId, inheritedSessionIds);
-      return;
-    }
-
-    if (!entry.isFile() || path.extname(entry.name) !== ".jsonl") {
-      return;
-    }
-
-    const metadata = await readSessionMetadata(sourcePath);
-    if (!metadata || !shouldSyncSessionMetadata(metadata, selectors)) {
-      return;
-    }
-
-    await ensureDir(path.dirname(destinationPath));
-    await copySessionWithProfileProvider(sourcePath, destinationPath, profileProviderId);
-    inheritedSessionIds.add(metadata.sessionId);
-  }));
-}
-
-async function copySessionWithProfileProvider(sourcePath: string, destinationPath: string, profileProviderId: string): Promise<void> {
-  const source = await fs.readFile(sourcePath, "utf8");
-  const newlineIndex = source.indexOf("\n");
-  const firstLine = newlineIndex === -1 ? source : source.slice(0, newlineIndex);
-  const remainder = newlineIndex === -1 ? "" : source.slice(newlineIndex);
-
-  try {
-    const event = JSON.parse(firstLine) as {
-      type?: string;
-      payload?: {
-        model_provider?: string;
-      };
-    };
-
-    if (event.type === "session_meta" && event.payload) {
-      event.payload.model_provider = profileProviderId;
-      await fs.writeFile(destinationPath, `${JSON.stringify(event)}${remainder}`, { mode: 0o600 });
-      return;
-    }
-  } catch {
-    // Fall back to a byte-for-byte copy if this is not a normal rollout file.
-  }
-
-  await fs.copyFile(sourcePath, destinationPath);
-}
-
-async function readSessionMetadata(sessionPath: string): Promise<{ sessionId: string; cwd: string } | null> {
-  const firstLine = await readFirstLine(sessionPath);
-  if (!firstLine) {
-    return null;
-  }
-
-  try {
-    const event = JSON.parse(firstLine) as {
-      type?: string;
-      payload?: {
-        session_id?: string;
-        id?: string;
-        cwd?: string;
-      };
-    };
-    if (event.type !== "session_meta" || !event.payload?.cwd) {
-      return null;
-    }
-
-    const sessionId = event.payload.session_id ?? event.payload.id;
-    return sessionId ? { sessionId, cwd: event.payload.cwd } : null;
-  } catch {
-    return null;
-  }
-}
-
-async function readFirstLine(filePath: string): Promise<string | null> {
-  const file = await fs.open(filePath, "r");
-  try {
-    const chunks: Buffer[] = [];
-    const buffer = Buffer.alloc(64 * 1024);
-    let totalBytes = 0;
-
-    while (totalBytes < 1024 * 1024) {
-      const { bytesRead } = await file.read(buffer, 0, buffer.length, totalBytes);
-      if (bytesRead === 0) {
-        break;
-      }
-
-      const chunk = Buffer.from(buffer.subarray(0, bytesRead));
-      const newlineIndex = chunk.indexOf(0x0a);
-      if (newlineIndex !== -1) {
-        chunks.push(chunk.subarray(0, newlineIndex));
-        return Buffer.concat(chunks).toString("utf8");
-      }
-
-      chunks.push(chunk);
-      totalBytes += bytesRead;
-    }
-
-    return chunks.length > 0 ? Buffer.concat(chunks).toString("utf8") : null;
-  } finally {
-    await file.close();
-  }
-}
-
 function isProjectSession(cwd: string, projectPath: string): boolean {
   const normalizedCwd = path.resolve(cwd);
-  return normalizedCwd === projectPath || normalizedCwd.startsWith(`${projectPath}${path.sep}`);
+  return normalizedCwd === projectPath || normalizedCwd.startsWith(projectPath.endsWith(path.sep) ? projectPath : projectPath + path.sep);
 }
 
 function isProjectHistorySession(cwd: string, projectPaths: string[]): boolean {
@@ -371,8 +311,8 @@ function isTaskHistorySession(cwd: string, selectors: HistorySyncSelectors): boo
     || normalizedCwd.startsWith(`${sourceTaskRoot}${path.sep}`));
 }
 
-function shouldSyncSessionMetadata(metadata: { cwd: string }, selectors: HistorySyncSelectors): boolean {
-  const isProject = isProjectHistorySession(metadata.cwd, selectors.projectPaths);
+function shouldSyncSessionMetadata(metadata: { sessionId: string; cwd: string }, selectors: HistorySyncSelectors): boolean {
+  const isProject = selectors.assignedThreadIds.has(metadata.sessionId) || isProjectHistorySession(metadata.cwd, selectors.projectPaths);
   const isTask = isTaskHistorySession(metadata.cwd, selectors);
   if (selectors.scope === "projects") {
     return isProject;
@@ -381,64 +321,6 @@ function shouldSyncSessionMetadata(metadata: { cwd: string }, selectors: History
     return isTask && !isProject;
   }
   return isProject || isTask;
-}
-
-function renderHistoryWhereClause(selectors: HistorySyncSelectors, inheritedSessionIds: Set<string>): string {
-  const clauses: string[] = [];
-  if (inheritedSessionIds.size > 0) {
-    clauses.push(`id IN (${Array.from(inheritedSessionIds).map(sqlString).join(",")})`);
-  }
-
-  if (selectors.scope === "projects" || selectors.scope === "all") {
-    clauses.push(...selectors.projectPaths.map((projectPath) => cwdWhereClause(projectPath)));
-  }
-
-  if (selectors.scope === "tasks" || selectors.scope === "all") {
-    clauses.push(`((${selectors.sourceTaskRoots.map(cwdWhereClause).join(" OR ")}) AND ${renderNotProjectWhereClause(selectors.projectPaths)})`);
-  }
-
-  return clauses.length > 0 ? clauses.join(" OR ") : "0";
-}
-
-async function collectSourceThreadReferencesIfPossible(sourceDb: string, selectors: HistorySyncSelectors): Promise<ThreadReference[]> {
-  if (!(await pathExists(sourceDb))) {
-    return [];
-  }
-
-  const historyWhere = renderHistoryWhereClause(selectors, new Set());
-  const rows = await querySqliteRows(sourceDb, `SELECT id, rollout_path AS rolloutPath FROM threads WHERE ${historyWhere};`);
-  return rows
-    .map((row) => ({
-      id: typeof row.id === "string" ? row.id : "",
-      rolloutPath: typeof row.rolloutPath === "string" ? row.rolloutPath : ""
-    }))
-    .filter((item): item is ThreadReference => Boolean(item.id && item.rolloutPath));
-}
-
-async function copyReferencedSessionRollouts(threadReferences: ThreadReference[], defaultCodexHome: string, profileCodexHome: string, profileProviderId: string): Promise<void> {
-  await Promise.all(threadReferences.map(async (threadReference) => {
-    const sourcePath = threadReference.rolloutPath;
-    if (!sourcePath.startsWith(`${defaultCodexHome}${path.sep}`) || !(await pathExists(sourcePath))) {
-      return;
-    }
-
-    const destinationPath = path.join(profileCodexHome, path.relative(defaultCodexHome, sourcePath));
-    await ensureDir(path.dirname(destinationPath));
-    await copySessionWithProfileProvider(sourcePath, destinationPath, profileProviderId);
-  }));
-}
-
-function cwdWhereClause(rootPath: string): string {
-  const root = path.resolve(rootPath);
-  return `(cwd = ${sqlString(root)} OR cwd LIKE ${sqlString(`${root}${path.sep}%`)})`;
-}
-
-function renderNotProjectWhereClause(projectPaths: string[]): string {
-  if (projectPaths.length === 0) {
-    return "1";
-  }
-
-  return projectPaths.map((projectPath) => `NOT ${cwdWhereClause(projectPath)}`).join(" AND ");
 }
 
 async function copyFilteredSessionIndexFile(sourcePath: string, destinationPath: string, inheritedSessionIds: Set<string>): Promise<void> {
@@ -477,60 +359,106 @@ function shouldKeepSessionIndexLine(line: string, inheritedSessionIds: Set<strin
   }
 }
 
-async function syncProjectThreadStateIfPossible(
-  sourceDb: string,
+interface HistoryDatabase {
+  sourceDb: string;
+  schema: Record<string, unknown>[];
+  threadColumns: Set<string>;
+  imported: Map<string, string>;
+  assignedProjects: Map<string, string>;
+  projectPaths: string[];
+}
+
+async function syncProjectThreadState(
+  { sourceDb, schema, threadColumns, projectPaths, imported, assignedProjects }: HistoryDatabase,
   destinationDb: string,
-  defaultCodexHome: string,
-  profileCodexHome: string,
-  profileProviderId: string,
-  sourceSessionIds: Set<string>,
-  retainedSessionIds: Set<string>
+  profileProviderId: string
 ): Promise<void> {
-  if (sourceSessionIds.size === 0 || retainedSessionIds.size === 0 || !(await pathExists(sourceDb))) {
-    return;
+  await ensureDir(path.dirname(destinationDb));
+  // Read the live schema through SQLite. Copying the main file alone misses
+  // committed WAL pages and also brings across unrelated account state.
+  const fresh = !(await pathExists(destinationDb));
+  if (fresh || !(await sqliteTableExists(destinationDb, "threads"))) {
+    await runSqlite(destinationDb, schema.map(row => row.sql + ";").join("\n"));
   }
 
-  await ensureDir(path.dirname(destinationDb));
-  await ensureThreadStateDatabase(sourceDb, destinationDb);
-
-  const selectedSessionIdsSql = renderSelectedSessionIdsSql(sourceSessionIds);
-  const retainedSessionIdsSql = renderSelectedSessionIdsSql(retainedSessionIds);
+  const selectedSessionIdsSql = Array.from(imported, ([id, rollout]) => {
+    const project = assignedProjects.get(id);
+    return `(${sqlString(id)}, ${sqlString(rollout)}, ${project ? sqlString(project) : "NULL"})`;
+  }).join(",");
+  const sourceUrl = pathToFileURL(sourceDb);
+  sourceUrl.search = "mode=ro";
+  const tables = new Set(schema.map(row => row.name));
+  const hasProjectId = threadColumns.has("project_id");
+  const copyProjects = tables.has("projects") && tables.has("project_roots") && (projectPaths.length > 0 || hasProjectId);
+  const rootList = projectPaths.map(sqlString).join(",") || "NULL";
+  const backfill = fresh && tables.has("backfill_state")
+    ? new Set((await querySqliteRows(sourceDb, "PRAGMA table_info(backfill_state)")).map(r => r.name))
+    : new Set();
+  const canCarryBackfill = ["id", "status", "last_success_at", "updated_at", "last_watermark"].every(key => backfill.has(key));
   const sql = `
 PRAGMA busy_timeout = 10000;
-ATTACH DATABASE ${sqlString(sourceDb)} AS source;
-CREATE TEMP TABLE selected_history_ids (id TEXT PRIMARY KEY);
-${selectedSessionIdsSql}
+ATTACH DATABASE ${sqlString(sourceUrl.href)} AS source;
+BEGIN;
+CREATE TEMP TABLE selected_history_ids (id TEXT PRIMARY KEY, rollout TEXT, project TEXT);
+INSERT INTO selected_history_ids VALUES ${selectedSessionIdsSql};
+CREATE TEMP TABLE new_history_ids AS SELECT id FROM selected_history_ids EXCEPT SELECT id FROM main.threads;
 INSERT OR IGNORE INTO _sqlx_migrations SELECT * FROM source._sqlx_migrations;
-INSERT OR REPLACE INTO threads SELECT * FROM source.threads WHERE id IN (SELECT id FROM selected_history_ids);
-UPDATE threads
-SET rollout_path = replace(rollout_path, ${sqlString(defaultCodexHome)}, ${sqlString(profileCodexHome)}),
-    model_provider = ${sqlString(profileProviderId)}
-WHERE id IN (SELECT id FROM selected_history_ids);
-INSERT OR REPLACE INTO thread_dynamic_tools
+${copyProjects ? `
+INSERT OR IGNORE INTO projects SELECT * FROM source.projects
+  WHERE id IN (SELECT project_id FROM source.project_roots WHERE path IN (${rootList}))
+  OR id IN (SELECT project FROM selected_history_ids)
+  ${hasProjectId ? "OR id IN (SELECT project_id FROM source.threads WHERE id IN (SELECT id FROM selected_history_ids))" : ""};
+INSERT OR IGNORE INTO project_roots SELECT * FROM source.project_roots WHERE project_id IN (SELECT id FROM main.projects);` : ""}
+${tables.has("thread_sections") && threadColumns.has("thread_section_id") ? `
+INSERT OR IGNORE INTO thread_sections SELECT * FROM source.thread_sections
+  WHERE id IN (SELECT thread_section_id FROM source.threads WHERE id IN (SELECT id FROM selected_history_ids));` : ""}
+INSERT INTO threads SELECT * FROM source.threads WHERE id IN (SELECT id FROM new_history_ids);
+UPDATE threads SET rollout_path = (SELECT rollout FROM selected_history_ids WHERE id = threads.id)
+WHERE id IN (SELECT id FROM selected_history_ids)
+  AND rollout_path <> (SELECT rollout FROM selected_history_ids WHERE id = threads.id);
+UPDATE threads SET model_provider = ${sqlString(profileProviderId)}
+WHERE id IN (SELECT id FROM selected_history_ids) AND model_provider <> ${sqlString(profileProviderId)};
+${copyProjects && hasProjectId ? `
+UPDATE threads SET project_id = (SELECT project FROM selected_history_ids WHERE id = threads.id)
+WHERE (project_id IS NULL OR id IN (SELECT id FROM new_history_ids))
+  AND id IN (SELECT id FROM selected_history_ids WHERE project IN (SELECT id FROM main.projects));` : ""}
+${copyProjects && hasProjectId && projectPaths.length ? `
+-- Old threads often have a cwd but no project_id. Prefer the deepest root
+-- and leave ties unassigned rather than guessing between projects.
+UPDATE threads SET project_id = (
+  SELECT CASE WHEN count(DISTINCT project_id) = 1 THEN min(project_id) END
+  FROM source.project_roots
+  WHERE path IN (${rootList}) AND (threads.cwd = path OR instr(threads.cwd, path || ${sqlString(path.sep)}) = 1)
+  GROUP BY path ORDER BY length(path) DESC LIMIT 1
+) WHERE project_id IS NULL AND id IN (SELECT id FROM new_history_ids);` : ""}
+INSERT OR IGNORE INTO thread_dynamic_tools
   SELECT * FROM source.thread_dynamic_tools
-  WHERE thread_id IN (SELECT id FROM selected_history_ids);
-INSERT OR REPLACE INTO thread_spawn_edges
+  WHERE thread_id IN (SELECT id FROM new_history_ids);
+${tables.has("thread_attachments") ? `
+INSERT OR IGNORE INTO thread_attachments SELECT * FROM source.thread_attachments
+  WHERE thread_id IN (SELECT id FROM new_history_ids);` : ""}
+${tables.has("session_model_ids") ? `
+INSERT OR IGNORE INTO session_model_ids SELECT * FROM source.session_model_ids
+  WHERE session_id IN (SELECT id FROM new_history_ids);` : ""}
+INSERT OR IGNORE INTO thread_spawn_edges
   SELECT * FROM source.thread_spawn_edges
-  WHERE parent_thread_id IN (SELECT id FROM selected_history_ids) OR child_thread_id IN (SELECT id FROM selected_history_ids);
-DETACH DATABASE source;
-DELETE FROM selected_history_ids;
-${retainedSessionIdsSql}
-DELETE FROM thread_dynamic_tools WHERE thread_id NOT IN (SELECT id FROM selected_history_ids);
-DELETE FROM thread_spawn_edges WHERE parent_thread_id NOT IN (SELECT id FROM threads) AND child_thread_id NOT IN (SELECT id FROM threads);
-DELETE FROM threads WHERE id NOT IN (SELECT id FROM selected_history_ids);
+  WHERE (parent_thread_id IN (SELECT id FROM new_history_ids) OR child_thread_id IN (SELECT id FROM new_history_ids))
+    AND parent_thread_id IN (SELECT id FROM main.threads) AND child_thread_id IN (SELECT id FROM main.threads);
+${canCarryBackfill ? `
+-- A fresh, fully indexed snapshot needs no second backfill. Replaying old
+-- thread_settings_applied events would restore the source model provider.
+-- Never inherit a cursor, an in-progress scan or a partial session index.
+INSERT OR IGNORE INTO main.backfill_state (id, status, last_success_at, updated_at)
+  SELECT id, status, last_success_at, updated_at FROM source.backfill_state
+  WHERE status = 'complete' AND NOT EXISTS (
+    SELECT id FROM selected_history_ids EXCEPT SELECT id FROM main.threads
+  );` : ""}
 DROP TABLE selected_history_ids;
+COMMIT;
+DETACH DATABASE source;
 `;
 
   await runSqlite(destinationDb, sql);
-}
-
-async function ensureThreadStateDatabase(sourceDb: string, destinationDb: string): Promise<void> {
-  if (await pathExists(destinationDb) && await sqliteTableExists(destinationDb, "threads")) {
-    return;
-  }
-
-  await fs.rm(destinationDb, { force: true });
-  await fs.copyFile(sourceDb, destinationDb);
 }
 
 async function runSqlite(databasePath: string, sql: string): Promise<void> {
@@ -560,7 +488,7 @@ async function sqliteTableExists(databasePath: string, tableName: string): Promi
 async function querySqliteRows(databasePath: string, sql: string): Promise<Record<string, unknown>[]> {
   const sqlite = await loadNodeSqliteModule();
   if (sqlite) {
-    const database = new sqlite.DatabaseSync(databasePath);
+    const database = new sqlite.DatabaseSync(databasePath, { readOnly: true });
     try {
       return database.prepare(sql).all();
     } finally {
@@ -568,7 +496,7 @@ async function querySqliteRows(databasePath: string, sql: string): Promise<Recor
     }
   }
 
-  const { stdout } = await execFileAsync("sqlite3", ["-json", databasePath, sql], { maxBuffer: 1024 * 1024 * 10 });
+  const { stdout } = await execFileAsync("sqlite3", ["-readonly", "-json", databasePath, sql], { maxBuffer: 1024 * 1024 * 10 });
   return stdout.trim() ? JSON.parse(stdout) as Record<string, unknown>[] : [];
 }
 
@@ -596,87 +524,179 @@ function sqlString(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
-async function syncProjectDesktopCatalogIfPossible(
-  defaultCodexHome: string,
-  profileCodexHome: string,
-  profileProviderId: string,
-  retainedSessionIds: Set<string>
-): Promise<void> {
-  const destinationStateDb = path.join(profileCodexHome, "state_5.sqlite");
-  const sourceCatalogDb = path.join(defaultCodexHome, DESKTOP_CATALOG_DB);
-  const destinationCatalogDb = path.join(profileCodexHome, DESKTOP_CATALOG_DB);
-
-  if (!(await pathExists(destinationStateDb)) || !(await pathExists(sourceCatalogDb))) {
-    return;
+// A paginated thread needs its turns and items even when the rollout exists.
+// Only carry rows for successfully imported local threads. Turn rowids are
+// database-local, so facts must be joined through the stable logical key.
+async function syncPaginatedHistory(source: string, target: string, ids: Set<string>): Promise<void> {
+  for (const name of ["thread_history_1.sqlite", "turn_metadata_1.sqlite"]) {
+    const sourceDb = path.join(source, name);
+    if (!(await pathExists(sourceDb))) continue;
+    const targetDb = path.join(target, name);
+    const schema = await querySqliteRows(sourceDb,
+      "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY rowid");
+    const tables = new Set(schema.map(row => row.name));
+    const fresh = !(await pathExists(targetDb));
+    const version = await querySqliteOne(sourceDb, "PRAGMA user_version");
+    const url = pathToFileURL(sourceDb);
+    url.search = "mode=ro";
+    const historyTables = ["thread_turns", "thread_items", "thread_realtime_items", "thread_history_projection_state"];
+    const statements = historyTables.filter(table => tables.has(table)).map(table =>
+      `INSERT OR IGNORE INTO main.${table} SELECT * FROM source.${table} WHERE thread_id IN (SELECT id FROM selected_history_ids);`);
+    if (tables.has("turns") && tables.has("facts")) {
+      statements.push(`INSERT OR IGNORE INTO main.turns (rollout, turn_id, position, final_agent_ordinal)
+        SELECT rollout, turn_id, position, final_agent_ordinal FROM source.turns
+        WHERE rollout IN (SELECT id FROM selected_history_ids);
+        INSERT OR IGNORE INTO main.facts (turn, ordinal, fact_index, item_id, payload)
+        SELECT dest.id, f.ordinal, f.fact_index, f.item_id, f.payload FROM source.facts f
+        JOIN source.turns original ON original.id=f.turn
+        JOIN main.turns dest ON dest.rollout=original.rollout AND dest.turn_id=original.turn_id
+        WHERE original.rollout IN (SELECT id FROM selected_history_ids);`);
+    }
+    if (!statements.length) continue;
+    await runSqlite(targetDb, `
+      PRAGMA busy_timeout = 10000;
+      ATTACH DATABASE ${sqlString(url.href)} AS source;
+      BEGIN;
+      ${fresh ? schema.map(row => row.sql + ";").join("\n") : ""}
+      ${fresh ? `PRAGMA main.user_version = ${Number(version?.user_version ?? 0)};` : ""}
+      ${fresh && tables.has("_sqlx_migrations") ? "INSERT INTO main._sqlx_migrations SELECT * FROM source._sqlx_migrations;" : ""}
+      CREATE TEMP TABLE selected_history_ids (id TEXT PRIMARY KEY);
+      ${renderSelectedSessionIdsSql(ids)}
+      ${statements.join("\n")}
+      COMMIT;`);
   }
-
-  await ensureDir(path.dirname(destinationCatalogDb));
-  if (!(await pathExists(destinationCatalogDb))) {
-    await fs.copyFile(sourceCatalogDb, destinationCatalogDb);
-  }
-
-  const selectedSessionIdsSql = renderSelectedSessionIdsSql(retainedSessionIds);
-  const sql = `
-PRAGMA busy_timeout = 10000;
-ATTACH DATABASE ${sqlString(destinationStateDb)} AS state;
-CREATE TEMP TABLE selected_history_ids (id TEXT PRIMARY KEY);
-${selectedSessionIdsSql}
-DELETE FROM local_thread_catalog;
-INSERT OR IGNORE INTO local_thread_catalog_hosts (host_id, host_kind) VALUES ('local', 'local');
-INSERT OR REPLACE INTO local_thread_catalog (
-  host_id,
-  thread_id,
-  display_title,
-  source_created_at,
-  source_updated_at,
-  cwd,
-  source_kind,
-  source_detail,
-  model_provider,
-  git_branch,
-  observation_sequence,
-  missing_candidate
-)
-SELECT
-  'local',
-  id,
-  title,
-  COALESCE(created_at_ms, created_at * 1000) / 1000.0,
-  COALESCE(NULLIF(recency_at_ms, 0), updated_at_ms, updated_at * 1000) / 1000.0,
-  cwd,
-  ${SOURCE_KIND_SQL},
-  NULL,
-  ${sqlString(profileProviderId)},
-  git_branch,
-  1,
-  0
-FROM state.threads
-WHERE archived = 0
-  AND preview <> ''
-  AND id IN (SELECT id FROM selected_history_ids);
-INSERT OR REPLACE INTO local_thread_catalog_sync_state (host_id, watermark_updated_at, initial_build_complete, observation_sequence)
-VALUES ('local', NULL, 1, 1);
-INSERT OR REPLACE INTO local_thread_catalog_metadata (id, catalog_revision) VALUES (1, 1);
-DETACH DATABASE state;
-DROP TABLE selected_history_ids;
-`;
-
-  await runSqlite(destinationCatalogDb, sql);
 }
 
-async function syncProjectGlobalStateIfPossible(defaultCodexHome: string, profileCodexHome: string, projectPaths: string[], syncScope: SessionHistorySyncScope, inheritedSessionIds: Set<string>): Promise<void> {
-  const sourcePath = path.join(defaultCodexHome, GLOBAL_STATE_FILE);
-  const destinationPath = path.join(profileCodexHome, GLOBAL_STATE_FILE);
-  if (inheritedSessionIds.size === 0 || !(await pathExists(sourcePath))) {
-    return;
+async function syncProjectDesktopCatalogIfPossible(source: string, destination: string, ids: Set<string>): Promise<void> {
+  const stateDb = path.join(destination, "state_5.sqlite");
+  if (!(await pathExists(stateDb))) return;
+  const stateCols = new Set((await querySqliteRows(stateDb, "PRAGMA table_info(threads)")).map(r => r.name));
+  const stateUrl = pathToFileURL(stateDb);
+  stateUrl.search = "mode=ro";
+  for (const name of ["codex.db", "codex-dev.db"]) {
+    const sourceDb = path.join(source, "sqlite", name);
+    const targetDb = path.join(destination, "sqlite", name);
+    if (!(await pathExists(targetDb))) {
+      if (!(await pathExists(sourceDb)) || !(await sqliteTableExists(sourceDb, "local_thread_catalog"))) continue;
+      await ensureDir(path.dirname(targetDb));
+      // Recreate the schema without inheriting other accounts, automations or remote hosts.
+      const schema = await querySqliteRows(sourceDb, "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY rowid");
+      const version = await querySqliteOne(sourceDb, "PRAGMA user_version");
+      const sourceUrl = pathToFileURL(sourceDb);
+      sourceUrl.search = "mode=ro";
+      await runSqlite(targetDb, `
+        ATTACH DATABASE ${sqlString(sourceUrl.href)} AS original;
+        BEGIN;
+        ${schema.map(row => row.sql + ";").join("\n")}
+        ${schema.some(r => r.name === "codex_schema_migrations") ? "INSERT INTO codex_schema_migrations SELECT * FROM original.codex_schema_migrations;" : ""}
+        PRAGMA main.user_version = ${Number(version?.user_version ?? 0)};
+        COMMIT;`);
+    }
+    const columns = new Set((await querySqliteRows(targetDb, "PRAGMA table_info(local_thread_catalog)")).map(r => r.name));
+    if (!columns.size) continue;
+    const hasProject = columns.has("project_id") && stateCols.has("project_id");
+    const extras = ["project_id", "originator", "thread_source"].filter(key => columns.has(key) && stateCols.has(key));
+    const recency = "COALESCE(NULLIF(recency_at_ms,0), updated_at_ms, updated_at * 1000) / 1000.0";
+    const extraValues = [...extras];
+    if (columns.has("source_recency_at")) {
+      extras.push("source_recency_at");
+      extraValues.push(recency);
+    }
+    await runSqlite(targetDb, `
+      PRAGMA busy_timeout = 10000;
+      ATTACH DATABASE ${sqlString(stateUrl.href)} AS state;
+      BEGIN;
+      CREATE TEMP TABLE selected_history_ids (id TEXT PRIMARY KEY);
+      ${renderSelectedSessionIdsSql(ids)}
+      INSERT OR IGNORE INTO local_thread_catalog_hosts (host_id,host_kind) VALUES ('local','local');
+      INSERT OR IGNORE INTO local_thread_catalog_sync_state (host_id, watermark_updated_at, initial_build_complete, observation_sequence)
+        VALUES ('local', NULL, 0, 1);
+      INSERT INTO local_thread_catalog (
+        host_id, thread_id, display_title, source_created_at, source_updated_at, cwd, source_kind,
+        source_detail, model_provider, git_branch, observation_sequence, missing_candidate
+        ${extras.map(key => ", " + key).join("")}
+      ) SELECT 'local', id, title, COALESCE(created_at_ms,created_at * 1000) / 1000.0,
+        ${recency}, cwd, ${SOURCE_KIND_SQL}, NULL, model_provider, git_branch,
+        (SELECT observation_sequence FROM local_thread_catalog_sync_state WHERE host_id='local'), 0
+        ${extraValues.map(value => ", " + value).join("")}
+      FROM state.threads
+      WHERE archived=0 AND preview<>'' AND id IN (SELECT id FROM selected_history_ids)
+        AND source NOT LIKE '{"subagent":%'
+        ${stateCols.has("attached_thread_parent_id") ? "AND attached_thread_parent_id IS NULL" : ""}
+      ON CONFLICT(host_id,thread_id) DO UPDATE SET model_provider=excluded.model_provider
+        ${hasProject ? ", project_id=COALESCE(local_thread_catalog.project_id, excluded.project_id)" : ""}
+        WHERE local_thread_catalog.model_provider IS NOT excluded.model_provider
+        ${hasProject ? "OR (local_thread_catalog.project_id IS NULL AND excluded.project_id IS NOT NULL)" : ""};
+      INSERT INTO local_thread_catalog_metadata (id,catalog_revision) VALUES (1,1)
+        ON CONFLICT(id) DO UPDATE SET catalog_revision=catalog_revision+1 WHERE changes()>0;
+      COMMIT;`);
+    // The release database is authoritative when both flavors are present.
+    break;
   }
+}
 
-  const sourceState = await readJsonObject(sourcePath);
-  const destinationState = await readJsonObject(destinationPath);
-  const mergedState = mergeProjectGlobalState(sourceState, destinationState, projectPaths, syncScope, inheritedSessionIds);
+async function readProjectState(home: string): Promise<Record<string, unknown>> {
+  const state = await readJsonObject(path.join(home, GLOBAL_STATE_FILE));
+  const db = path.join(home, GLOBAL_STATE_DB);
+  if (!(await pathExists(db)) || !(await sqliteTableExists(db, "settings"))) return state;
+  const rows = await querySqliteRows(db,
+    `SELECT key,value FROM settings WHERE scope='global' AND key IN (${PROJECT_KEYS.map(sqlString).join(",")})`);
+  for (const { key, value } of rows) {
+    if (typeof key === "string" && typeof value === "string") state[key] = JSON.parse(value);
+  }
+  return state;
+}
 
-  await ensureDir(path.dirname(destinationPath));
-  await fs.writeFile(destinationPath, `${JSON.stringify(mergedState)}\n`, { mode: 0o600 });
+function projectMapping(state: Record<string, unknown>, home: string): Record<string, string> {
+  return asStringRecord(asObject(state[PROJECT_MAPPING])[`local:${home}`]);
+}
+
+function localAssignments(state: Record<string, unknown>, roots: string[]): Map<string, string> {
+  const projects = asObject(state["local-projects"]);
+  const hosts = asStringRecord(state["thread-project-membership-host-ids"]);
+  const assignments = new Map<string, string>();
+  for (const [id, raw] of Object.entries(asObject(state["thread-project-assignments"]))) {
+    const { projectKind, projectId } = asObject(raw);
+    if (projectKind !== "local" || (hosts[id] && hosts[id] !== "local")) continue;
+    if (typeof projectId === "string" && asStringArray(asObject(projects[projectId]).rootPaths)
+      .some(root => isProjectRoot(root) && roots.includes(path.resolve(root)))) assignments.set(id, projectId);
+  }
+  return assignments;
+}
+
+async function syncProjectGlobalStateIfPossible(
+  source: string, destination: string, projectPaths: string[], scope: SessionHistorySyncScope, ids: Set<string>,
+  sourceState: Record<string, unknown>, targetState: Record<string, unknown>
+): Promise<void> {
+  const merged = mergeProjectGlobalState(sourceState, targetState, projectPaths, scope, ids);
+  const settings = path.join(destination, GLOBAL_STATE_DB);
+  if (scope !== "tasks") {
+    const mappings = asObject(merged[PROJECT_MAPPING]);
+    const local = projectMapping(targetState, destination);
+    const imported = asObject(merged["local-projects"]);
+    for (const [id, serverId] of Object.entries(projectMapping(sourceState, source))) {
+      if (Object.hasOwn(imported, id)) local[id] ??= serverId;
+    }
+    if (Object.keys(local).length) {
+      mappings[`local:${destination}`] = local;
+      merged[PROJECT_MAPPING] = mappings;
+    }
+    if (await pathExists(path.join(source, GLOBAL_STATE_DB)) || await pathExists(settings)) {
+      const values = PROJECT_KEYS.filter(key => merged[key] !== undefined)
+        .map(key => `('global',${sqlString(key)},${sqlString(JSON.stringify(merged[key]))})`);
+      if (values.length) {
+        const fresh = !(await pathExists(settings));
+        await runSqlite(settings, `BEGIN;
+          CREATE TABLE IF NOT EXISTS settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+            PRIMARY KEY(scope,key)) WITHOUT ROWID;
+          ${fresh ? "PRAGMA user_version=1;" : ""}
+          INSERT INTO settings(scope,key,value) VALUES ${values.join(",")}
+            ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value;
+          COMMIT;`);
+      }
+    }
+  }
+  await fs.writeFile(path.join(destination, GLOBAL_STATE_FILE), `${JSON.stringify(merged)}\n`, { mode: 0o600 });
 }
 
 async function readJsonObject(filePath: string): Promise<Record<string, unknown>> {
@@ -697,12 +717,8 @@ function mergeProjectGlobalState(sourceState: Record<string, unknown>, destinati
   const shouldSyncProjectShells = syncScope !== "tasks";
   if (shouldSyncProjectShells) {
     mergeStringArrayProjects(merged, sourceState, "electron-saved-workspace-roots", projectPaths);
-    mergeStringArrayProjects(merged, sourceState, "project-order", projectPaths);
+    mergeProjectMetadata(merged, sourceState, projectPaths, inheritedSessionIds);
     mergeStringArrayProjects(merged, sourceState, "active-workspace-roots", projectPaths);
-  } else {
-    delete merged["electron-saved-workspace-roots"];
-    delete merged["project-order"];
-    delete merged["active-workspace-roots"];
   }
 
   const sourceHints = asStringRecord(sourceState["thread-workspace-root-hints"]);
@@ -728,12 +744,6 @@ function mergeProjectGlobalState(sourceState: Record<string, unknown>, destinati
     }
     if ("flat-project-sidebar-preferences-v1" in sourcePersisted) {
       destinationPersisted["flat-project-sidebar-preferences-v1"] = sourcePersisted["flat-project-sidebar-preferences-v1"];
-    }
-  } else {
-    for (const key of Object.keys(destinationPersisted)) {
-      if (key.startsWith("sidebar-project-expanded-v1-codex:")) {
-        delete destinationPersisted[key];
-      }
     }
   }
   if (Object.keys(destinationPersisted).length > 0) {
@@ -845,6 +855,41 @@ function sanitizePersistedAtomState(state: Record<string, unknown>): Record<stri
   return sanitized;
 }
 
+function mergeProjectMetadata(destination: Record<string, unknown>, source: Record<string, unknown>, projectPaths: string[], sessionIds: Set<string>): void {
+  const projects = asObject(destination["local-projects"]);
+  const imported = new Set<string>();
+  for (const [id, value] of Object.entries(asObject(source["local-projects"]))) {
+    const project = asObject(value);
+    const rootPaths = asStringArray(project.rootPaths).filter(root => isProjectRoot(root) && projectPaths.includes(path.resolve(root)));
+    if (rootPaths.length > 0) {
+      projects[id] ??= { ...project, rootPaths };
+      imported.add(id);
+    }
+  }
+  if (imported.size > 0) {
+    destination["local-projects"] = projects;
+    const assignments = asObject(destination["thread-project-assignments"]);
+    const hosts = asStringRecord(destination["thread-project-membership-host-ids"]);
+    const sourceAssignments = asObject(source["thread-project-assignments"]);
+    for (const [id, projectId] of localAssignments(source, projectPaths)) {
+      if (sessionIds.has(id) && imported.has(projectId) && !Object.hasOwn(assignments, id)) {
+        assignments[id] = sourceAssignments[id];
+        hosts[id] = "local";
+      }
+    }
+    if (Object.keys(hosts).length) destination["thread-project-membership-host-ids"] = hosts;
+    if (Object.keys(assignments).length > 0) {
+      destination["thread-project-assignments"] = assignments;
+    }
+  }
+
+  const order = asStringArray(source["project-order"]).filter(entry =>
+    imported.has(entry) || (isProjectRoot(entry) && projectPaths.includes(path.resolve(entry)))
+  );
+  const entries = order.length ? order : imported.size ? [...imported] : projectPaths;
+  destination["project-order"] = [...new Set([...asStringArray(destination["project-order"]), ...entries])];
+}
+
 function mergeStringArrayProjects(destination: Record<string, unknown>, source: Record<string, unknown>, key: string, projectPaths: string[]): void {
   const safeProjectPaths = projectPaths.filter(isSafeGlobalWorkspaceRoot);
   if (safeProjectPaths.length === 0) {
@@ -853,7 +898,7 @@ function mergeStringArrayProjects(destination: Record<string, unknown>, source: 
 
   const values = asStringArray(destination[key]);
   const sourceValues = asStringArray(source[key])
-    .filter(isSafeGlobalWorkspaceRoot)
+    .filter(isProjectRoot)
     .filter((value) => isProjectHistorySession(value, safeProjectPaths));
   for (const value of sourceValues.length > 0 ? sourceValues : safeProjectPaths) {
     if (!values.includes(value)) {

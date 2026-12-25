@@ -13,7 +13,8 @@ The verified migration covers two kinds of sidebar history:
 
 Both kinds of history use the same underlying storage model. The difference is classification:
 
-- Project threads are selected by `cwd == projectPath` or `cwd` inside `projectPath`.
+- Project sync keeps explicit SQLite project assignments and matches a thread's working directory against registered roots. Older clients list paths in `project-order` or `electron-saved-workspace-roots`. Newer clients may store IDs in `project-order` and paths in `local-projects[*].rootPaths` or SQLite `project_roots`.
+- For a thread without a project ID, sync uses the deepest matching SQLite root. If several projects share that root, the thread remains unassigned. Missing rollout files are skipped. Run `npm run verify:project-history` to check both formats with temporary data.
 - Task threads are ordinary user threads whose `cwd` is not grouped under the selected project, often using temporary/date-based work directories.
 
 ## Important Files
